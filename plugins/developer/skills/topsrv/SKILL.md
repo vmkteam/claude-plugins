@@ -55,7 +55,7 @@ pcurl @{topsrv_profile} -sS https://app.topsrv.io/api/v1/rpc/ \
 | `alert.silence` | alerts:write | `input`: `matcher`, `startsAt`, `endsAt`, `comment` | созданное окно тишины |
 | `inventory.hosts` | inventory:read | — | ОС, ядро, пакеты, `cveCount`/`fixableCount`, `rebootRequired`, `lastAuditAt` |
 | `inventory.findings` | inventory:read | `hostname` | открытые уязвимости хоста: пакет, версия, `fixedInVersion`, advisory, CVE |
-| `botlog.search` | botlogs:read | `filter`, `limit`? (≤1000), `offset`? | события ботов |
+| `botlog.search` | botlogs:read | `filter`, `limit`? (≤1000), `offset`?, `sortDir`? | сырые события ботов, по умолчанию новые первыми |
 | `weblog.summary` | weblogs:read | `filter` | число запросов, avg/p50/p95 мс, ответы по классам |
 | `weblog.top` | weblogs:read | `groupBy`, `filter`, `sortBy`?, `sortDir`?, `limit`? (≤500), `offset`?, `details`? | трафик, сгруппированный по измерению |
 | `weblog.networks` | weblogs:read | `filter`, `sortBy`?, `minIPs`?, `limit`? (≤200) | строка на автономную систему |
@@ -199,10 +199,14 @@ pcurl @{topsrv_profile} -sS https://app.topsrv.io/api/v1/rpc/ \
 | Методы | `search` | `summary`, `top`, `networks`, `blockImpact`, `search` |
 
 - `filter` обязателен: `{}` — последние 24 часа. Время — RFC3339; `from` включительно, `to` строго.
-- Фильтры weblog — массивы: `host`, `serverName`, `path`, `pathTopSection`, `method`, `status`, `statusClass` (`2xx`…`5xx`, `dropped` — 444, 499 и коды выше 599), `remoteAddr` (IP или IPv4 CIDR), `asn`, `asnOrg`, `networkType`, `country`, `userAgent`, `botName`, `verifyState`, `requestId`, `visitorId`; скаляры `uaMatched`, `ipListed`, `requestTimeMinMs`.
+- Фильтры weblog — массивы: `host`, `serverName`, `path`, `pathPrefix`, `pathTopSection`, `method`, `status`, `statusClass` (`2xx`…`5xx`, `dropped` — 444, 499 и коды выше 599), `remoteAddr` (IP или IPv4 CIDR), `asn`, `asnOrg`, `networkType`, `country`, `userAgent`, `botName`, `verifyState`, `requestId`, `visitorId`; скаляры `uaMatched`, `ipListed`, `requestTimeMinMs`.
+- Фильтры botlog — массивы: `botFamily`, `botName`, `host`, `path`, `pathPrefix`, `pathTopSection`, `status`, `statusClass`, `remoteAddr` (IP или IPv4 CIDR), `country`, `verifyState`. `pathPrefix` — начало пути без query string: `/blog/2026/` отделит статьи года от `/blog/tags/`, а `pathTopSection` — нет, у обоих первый сегмент `blog`. Подстроки и регулярок по URI нет ни в одном потоке.
+- `pathPrefix` (в обоих потоках) читает путь каждого события окна, поэтому окно больше 100M событий сервер отклоняет с 400 «narrow from/to or filter by host» (для botlog — `botFamily`). На больших проектах сужай окно или добавляй `host` / `botFamily`; на 400 режь период на части, а не убирай префикс.
+- Незнакомое поле фильтра сервер молча игнорирует, и ответ выглядит как «всё совпало»: `uri`, `url`, `path_prefix` вместо `pathPrefix` вернут весь трафик окна. Регистр букв в имени не важен (`pathprefix` сработает), а написание — важно. Сверяй имена с этим списком.
 - `weblog.top`: `groupBy` — host | hostPath | path | pathTopSection | remoteAddr | asn | userAgent | country | status | platform | appVersion | platformVersion | visitorId; `sortBy` — requests | bytes | effort | avgMs | p95Ms | c4xx | c5xx | firstSeen | lastSeen. `effort` — суммарное время обслуживания: сколько группа стоит бэкенду.
 - Прежде чем советовать блокировку IP, UA или подсети — `weblog.blockImpact`: `visitorsOnlyHere` показывает, сколько живых посетителей потеряют доступ.
 - `weblog.search` выгружай по времени, а не по offset: `sortDir: "asc"`, сдвигай `from` на время последнего события, дубли отбрасывай по `requestId`.
+- `botlog.search` за долгий период выгружай окнами (например, по суткам: `to` строгий, окна не пересекаются), а не глубоким `offset` — каждый шаг offset заново сканирует префикс выборки. У событий botlog нет `requestId`, поэтому способ weblog с дедупликацией здесь не подходит.
 - `requestId` — id запроса, который nginx передал бэкенду: по нему событие находится в логах сервиса (`/loki`).
 - `botlog.search` с `limit` больше 1000 отвечает 400, а не урезанной страницей. `verifyState: spoofed` — UA бота, но IP не подтверждает бота.
 - Ответы: `weblog.top` — `result.rows[]`, значение группы в `value`, стоимость группы в `effortMs`; `weblog.search` — `result.events[]`, адрес с query string в `uri` (поля `path` у события нет), время — `requestTimeMs` и `upstreamMs`.
@@ -232,6 +236,10 @@ pcurl @{topsrv_profile} -sS https://app.topsrv.io/api/v1/rpc/ \
 # Поддельные боты за сутки
 pcurl @{topsrv_profile} -sS https://app.topsrv.io/api/v1/rpc/ \
   -d '{"jsonrpc":"2.0","id":1,"method":"botlog.search","params":{"filter":{"verifyState":["spoofed"]},"limit":100}}'
+
+# Что AI-боты читали в разделе за неделю, старые первыми
+pcurl @{topsrv_profile} -sS https://app.topsrv.io/api/v1/rpc/ -d "$(jq -nc \
+  '{jsonrpc:"2.0",id:1,method:"botlog.search",params:{filter:{from:(now-7*86400|todate),pathPrefix:["/blog/"],botFamily:["openai","anthropic"]},sortDir:"asc",limit:1000}}')"
 ```
 
 ## Ошибки
